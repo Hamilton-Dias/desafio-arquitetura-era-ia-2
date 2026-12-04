@@ -1,5 +1,13 @@
 # Changelog do assistente
 
+## 2026-12-04
+- Resposta aos incidentes de setembro (INC-01 a INC-06), com as decisões em `docs/adr/`.
+- Cache de respostas com a empresa na chave e no filtro; respostas com dados do colaborador não são cacheadas (ADR 0001).
+- Reindexação remove trechos de documentos removidos e apaga as respostas em cache da empresa quando a base muda (ADR 0002).
+- Data e hora passam para o fim do system prompt, depois do manual: o prefixo estável volta a ser aproveitado pelo cache do provider (ADR 0003).
+- Política de conteúdo na publicação (`422` com o motivo) e barreira na saída contra conteúdo hostil (ADR 0004).
+- Spans por etapa com GenAI semantic conventions, captura de conteúdo só em `development` e exportação pelo OpenTelemetry Collector, que redige CPF e salário (ADR 0005).
+
 ## 2026-08-12
 - O assistente passa a receber a data e a hora atuais no início das instruções do modelo. Pedido do produto: responder perguntas que dependem do dia, como prazos de solicitação de férias.
 

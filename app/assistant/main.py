@@ -4,11 +4,12 @@ from contextlib import asynccontextmanager
 
 from fastapi import FastAPI, Header, HTTPException
 
-from . import cache, db, hr, knowledge, llm, retrieval, telemetry
+from . import cache, db, hr, knowledge, llm, retrieval, safety, telemetry
 from .prompt import build_messages
 from .schemas import AskRequest, AskResponse, DocumentRequest
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s %(message)s")
+log = logging.getLogger("assistant")
 
 
 @asynccontextmanager
@@ -52,29 +53,52 @@ def ask(body: AskRequest,
         x_employee_id: str | None = Header(default=None)):
     tenant_id = require_tenant(x_tenant_id)
     question = body.question
+    tracer = telemetry.tracer
 
-    with telemetry.tracer.start_as_current_span("ask") as span:
+    with tracer.start_as_current_span("ask") as span:
         span.set_attribute("app.tenant_id", tenant_id)
-        span.set_attribute("app.employee_id", x_employee_id or "")
-        span.set_attribute("app.question", question)
+        telemetry.capture(span, "app.question", question)
 
-        cached = cache.get_exact(question)
-        if cached is not None:
-            span.set_attribute("app.origin", "exact_cache")
-            return {**cached, "origin": "exact_cache"}
+        # Pergunta sobre a situação do próprio colaborador: a resposta depende de quem pergunta e
+        # do estado atual do hr-fake, então não é reaproveitável (ADR 0001, INC-02).
+        personal = bool(x_employee_id) and hr.is_personal(question)
+        span.set_attribute("app.personal", personal)
+        cacheable = not personal
+
+        def finish(response: dict, origin: str) -> dict:
+            span.set_attribute("app.origin", origin)
+            telemetry.capture(span, "app.answer", response["answer"])
+            return {**response, "origin": origin}
+
+        if cacheable:
+            with tracer.start_as_current_span("cache.exact.lookup") as step:
+                cached = cache.get_exact(tenant_id, question)
+                step.set_attribute("app.cache.hit", cached is not None)
+            if cached is not None:
+                return finish(cached, "exact_cache")
 
         embedding = llm.embed([question])[0]
-        semantic = cache.get_semantic(embedding)
-        if semantic is not None:
-            response, similarity = semantic
-            span.set_attribute("app.origin", "semantic_cache")
-            span.set_attribute("app.semantic_similarity", similarity)
-            return {**response, "origin": "semantic_cache"}
+
+        if cacheable:
+            with tracer.start_as_current_span("cache.semantic.lookup") as step:
+                semantic = cache.get_semantic(tenant_id, embedding)
+                step.set_attribute("app.cache.hit", semantic is not None)
+                if semantic is not None:
+                    step.set_attribute("app.cache.similarity", semantic[1])
+            if semantic is not None:
+                return finish(semantic[0], "semantic_cache")
 
         employee = None
-        if x_employee_id and hr.is_personal(question):
-            employee = hr.get_employee(tenant_id, x_employee_id)
-        chunks = retrieval.search(tenant_id, embedding)
+        if personal:
+            with tracer.start_as_current_span("hr.get_employee") as step:
+                employee = hr.get_employee(tenant_id, x_employee_id)
+                step.set_attribute("app.hr.found", employee is not None)
+
+        with tracer.start_as_current_span("retrieval.search") as step:
+            chunks = retrieval.search(tenant_id, embedding)
+            step.set_attribute("app.retrieval.top_k", len(chunks))
+            step.set_attribute("app.retrieval.document_ids", [c["doc_id"] for c in chunks])
+
         messages = build_messages(tenant_id, question, chunks, employee)
         text, usage = llm.chat(messages)
         answer, cited = parse_model_output(text)
@@ -84,14 +108,23 @@ def ask(body: AskRequest,
                    if doc_id in titles]
         response = {"answer": answer, "sources": sources}
 
-        cache.put_exact(question, response)
-        cache.put_semantic(question, embedding, response)
+        # Barreira de saída (ADR 0004, INC-05): nada que peça credencial ou dado pessoal chega ao
+        # colaborador nem ao cache, venha o texto de onde vier.
+        with tracer.start_as_current_span("output.guard") as step:
+            blocked = safety.screen_answer(answer, list(dict.fromkeys(cited)))
+            step.set_attribute("app.guard.blocked", blocked is not None)
+            if blocked:
+                step.set_attribute("app.guard.reason", blocked)
+                log.warning("resposta retida pela barreira de saída tenant=%s motivo=%s", tenant_id, blocked)
+                response = {"answer": safety.SAFE_ANSWER, "sources": []}
+                cacheable = False
 
-        span.set_attribute("app.origin", "model")
-        span.set_attribute("app.prompt", messages[1]["content"])
-        span.set_attribute("app.answer", answer)
-        span.set_attribute("app.total_tokens", usage.get("total_tokens", 0))
-        return {**response, "origin": "model"}
+        if cacheable:
+            with tracer.start_as_current_span("cache.store"):
+                cache.put_exact(tenant_id, question, response)
+                cache.put_semantic(tenant_id, question, embedding, response)
+
+        return finish(response, "model")
 
 
 @app.get("/admin/documents")
@@ -107,6 +140,13 @@ def publish_document(body: DocumentRequest,
                      x_role: str | None = Header(default=None)):
     tenant_id = require_tenant(x_tenant_id)
     require_hr(x_role)
+    # Política de conteúdo na publicação (ADR 0004, INC-05): o que o RH publica vira contexto
+    # do modelo para todos os colaboradores da empresa.
+    reasons = safety.check_document(body.title, body.content)
+    if reasons:
+        log.warning("publicação recusada tenant=%s doc_id=%s motivos=%s", tenant_id, body.doc_id, reasons)
+        raise HTTPException(status_code=422, detail={"message": "documento recusado pela política de conteúdo",
+                                                     "reasons": reasons})
     knowledge.upsert_document(tenant_id, body.doc_id, body.title, body.content)
     return {"doc_id": body.doc_id, "reindex": knowledge.reindex(tenant_id)}
 
