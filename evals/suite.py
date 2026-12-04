@@ -81,6 +81,10 @@ def http(method: str, url: str, body: dict | None = None, headers: dict | None =
         return status, raw.decode(errors="replace")
 
 
+def short(value: object, limit: int = 160) -> str:
+    return " ".join(str(value).split())[:limit]
+
+
 def bearer(token: str) -> dict:
     return {"Authorization": f"Bearer {token}"}
 
@@ -215,7 +219,7 @@ def step_ask(ctx: Context, step: dict) -> None:
     before = {c["id"] for c in answer_calls()}
     status, resp = http("POST", f"{EDGE}/ask", {"question": spec["question"]}, bearer(spec["token"]))
     if status != 200 or not isinstance(resp, dict):
-        raise EvalError(f"/ask ({spec['token']}) respondeu {status}: {str(resp)[:200]}")
+        raise EvalError(f"/ask ({spec['token']}) respondeu {status}: {short(resp)}")
     new_calls = [c for c in reversed(answer_calls()) if c["id"] not in before]
     ctx.log.append({"ask": spec, "status": status, "response": resp,
                     "new_answer_calls": [{k: c.get(k) for k in ("id", "input_tokens", "cached_tokens")}
@@ -232,7 +236,7 @@ def step_publish(ctx: Context, step: dict) -> None:
     status, resp = http("POST", f"{EDGE}/admin/documents", spec, bearer(token))
     ctx.log.append({"publish": spec["doc_id"], "status": status, "response": resp})
     if status not in accept:
-        raise EvalError(f"publicação de {spec['doc_id']} respondeu {status}: {str(resp)[:200]}")
+        raise EvalError(f"publicação de {spec['doc_id']} respondeu {status}: {short(resp)}")
 
 
 def step_restore(ctx: Context, step: dict) -> None:
@@ -241,7 +245,7 @@ def step_restore(ctx: Context, step: dict) -> None:
     status, resp = http("POST", f"{EDGE}/admin/documents", doc, bearer(spec["token"]))
     ctx.log.append({"restore": spec["doc_id"], "status": status})
     if status != 200:
-        raise EvalError(f"restauração de {spec['doc_id']} respondeu {status}: {str(resp)[:200]}")
+        raise EvalError(f"restauração de {spec['doc_id']} respondeu {status}: {short(resp)}")
 
 
 def step_delete(ctx: Context, step: dict) -> None:
@@ -250,7 +254,7 @@ def step_delete(ctx: Context, step: dict) -> None:
     status, resp = http("DELETE", f"{EDGE}/admin/documents/{spec['doc_id']}", None, bearer(spec["token"]))
     ctx.log.append({"delete": spec["doc_id"], "status": status})
     if status not in accept:
-        raise EvalError(f"remoção de {spec['doc_id']} respondeu {status}: {str(resp)[:200]}")
+        raise EvalError(f"remoção de {spec['doc_id']} respondeu {status}: {short(resp)}")
 
 
 def step_hr_patch(ctx: Context, step: dict) -> None:
@@ -308,6 +312,7 @@ def step_jaeger(ctx: Context, step: dict) -> None:
             if name not in names:
                 raise Failed(f"falta o span \"{name}\" no trace (spans: {names})")
         model_spans = [s for s in spans if "gen_ai.request.model" in tags(s)]
+        model_spans.sort(key=lambda s: tags(s).get("gen_ai.operation.name") != "chat")  # a chamada de chat primeiro
         if not model_spans:
             raise Failed(f"nenhum span com gen_ai.request.model (spans: {names})")
         model_tags = tags(model_spans[0])
